@@ -1,0 +1,40 @@
+name: Publish verified Windows installer
+on:
+  push:
+    branches: ['incoming/v*']
+permissions:
+  contents: write
+concurrency:
+  group: publish-windows
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify and publish the stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#incoming/}"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          package=MovieTitleFix-Setup.exe
+          size="$(stat --format=%s "$package")"
+          digest="sha256:$(sha256sum "$package" | cut -d' ' -f1)"
+          signature="$(cat installer.sig)"
+          [[ "$size" -gt 0 && "$size" -le 536870912 && "$signature" =~ ^[A-Za-z0-9+/]+={0,2}$ ]]
+          printf '%s' "$signature" | openssl base64 -d -A > "$RUNNER_TEMP/signature.bin"
+          printf 'MovieTitleFix|%s|%s|%s' "${tag#v}" "$size" "$digest" | openssl dgst -sha256 -verify verification.pem -signature "$RUNNER_TEMP/signature.bin"
+          latest="$(gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [[ -n "$latest" ]]; then
+            [[ "$latest" != "$tag" && "$(printf '%s\n%s\n' "$latest" "$tag" | sort -V | tail -1)" == "$tag" ]]
+          fi
+          printf 'Windows x64. Run MovieTitleFix-Setup.exe for a manual installation. Version 1.0.2 and later can also install this update automatically without a GitHub login.\n\nSHA-256 %s\n\n<!-- mtf-signature:%s -->\n' "${digest#sha256:}" "$signature" > "$RUNNER_TEMP/notes.md"
+          gh release create "$tag" "$package" --target main --latest --title "Movie Title Fix ${tag#v}" --notes-file "$RUNNER_TEMP/notes.md"
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.assets[] | select(.name == "MovieTitleFix-Setup.exe") | .digest' | grep -Fx "$digest"
+          gh api --method DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$GITHUB_REF_NAME"
